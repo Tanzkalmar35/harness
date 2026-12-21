@@ -1,0 +1,18 @@
+# Copy to .github/workflows/gate.yml (.github/ is a protected path, so add it on a human branch).
+# Assumes the harness repo is a git submodule at .harness/core, pinned to a commit.
+name: gate
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+      - name: Mechanical gate (strict)
+        run: .harness/core/bin/gate check --strict --base origin/main --branch "${GITHUB_HEAD_REF}"
+      - name: Annotation audit
+        run: .harness/core/bin/gate audit

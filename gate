@@ -1,0 +1,462 @@
+#!/usr/bin/env bash
+# gate: mechanical checks and review tooling for FRAMEWORK.md v0.2.
+# Hooks and CI call this same script. It reads git state and files only,
+# so it works for any language. Language-specific checks come from ratchets.
+set -euo pipefail
+set -f   # no globbing: patterns are passed to git as pathspecs
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HARNESS_ROOT="$(dirname "$(dirname "$SELF")")"
+# shellcheck disable=SC1091
+. "$HARNESS_ROOT/harness.conf"
+
+die() { echo "gate: $*" >&2; exit 2; }
+git rev-parse --show-toplevel >/dev/null 2>&1 || die "not inside a git repository"
+PROJECT_ROOT="$(git rev-parse --show-toplevel)"
+cd "$PROJECT_ROOT"
+HDIR=".harness"
+
+# Projects may override only these keys (they can strengthen, never weaken, the limits).
+if [ -f "$HDIR/project.conf" ]; then
+  while IFS= read -r _line; do
+    case "$_line" in
+      CORE_MANIFESTS=*|CORE_TRIGGER_REGEX=*|SIZE_EXCLUDE=*|NONCODE_GLOBS=*|BASE_REF=*) eval "$_line" ;;
+    esac
+  done < "$HDIR/project.conf"
+fi
+
+FAILS=0
+fail() { echo "  FAIL: $*"; FAILS=$((FAILS + 1)); }
+ok()   { echo "  ok:   $*"; }
+note() { echo "  note: $*"; }
+
+STRICT=0; BASE="$BASE_REF"; BRANCH=""; TIER_DECL=""; DEFECTS=0; FORCE=0; REST=()
+parse_opts() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --strict) STRICT=1 ;;
+      --force) FORCE=1 ;;
+      --base) BASE="$2"; shift ;;
+      --branch) BRANCH="$2"; shift ;;
+      --tier) TIER_DECL="$2"; shift ;;
+      --defects) DEFECTS="$2"; shift ;;
+      *) REST+=("$1") ;;
+    esac
+    shift
+  done
+  [ -n "$BRANCH" ] || BRANCH="${HARNESS_BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
+}
+
+now() { echo "${HARNESS_NOW:-$(date +%s)}"; }
+iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; }
+isodate() { date -u -d "@$1" +%F 2>/dev/null || date -u -r "$1" +%F; }
+
+# ---------- pathspec helpers ----------
+pspec() { # pspec <magic> <glob>: patterns without a slash match in any directory
+  local magic="$1" g="$2"
+  case "$g" in */) g="${g}**" ;; esac
+  case "$g" in */*) printf ':(%s)%s\n' "$magic" "$g" ;; *) printf ':(%s)**/%s\n' "$magic" "$g" ;; esac
+}
+excludes() { local g; for g in $1; do pspec 'exclude,glob' "$g"; done; }
+patterns_from() { if [ -f "$1" ]; then grep -vE '^[[:space:]]*(#|$)' "$1" || true; fi; }
+
+resolve_base() {
+  git rev-parse --verify -q "$BASE" >/dev/null || die "base ref '$BASE' not found (use --base)"
+  MB="$(git merge-base "$BASE" HEAD)"
+  mapfile -t NC_EX < <(excludes "$NONCODE_GLOBS")
+}
+
+changed_matching() { # patterns on stdin -> changed files that match any of them
+  local specs=() p
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    specs+=("$(pspec glob "$p")")
+  done
+  [ "${#specs[@]}" -gt 0 ] || return 0
+  git diff --name-only --no-renames "$MB" HEAD -- "${specs[@]}"
+}
+
+added_code() {
+  git diff -U0 --no-renames "$MB" HEAD -- . ${NC_EX[@]+"${NC_EX[@]}"} | grep '^+' | grep -v '^+++ ' || true
+}
+
+changed_lines() {
+  local ex=()
+  mapfile -t ex < <(excludes "$SIZE_EXCLUDE")
+  git diff --numstat --no-renames "$MB" HEAD -- . ${ex[@]+"${ex[@]}"} | awk '$1!="-"{s+=$1+$2} END{print s+0}'
+}
+
+is_agent_branch() { case "$BRANCH" in "$AGENT_BRANCH_PREFIX"*) return 0 ;; *) return 1 ;; esac; }
+slug() { echo "$BRANCH" | tr '/' '-'; }
+RECORD() { echo "$HDIR/gates/$(slug).md"; }
+
+record_field() {
+  [ -f "$(RECORD)" ] || return 1
+  awk -v k="$1" 'BEGIN{n=0} /^---$/{n++; next} n==1{i=index($0,":"); if(i>0 && substr($0,1,i-1)==k){v=substr($0,i+1); sub(/^[ \t]+/,"",v); sub(/[ \t]+$/,"",v); print v; exit}}' "$(RECORD)"
+}
+set_field() { # set_field <file> <key> <value>
+  local tmp; tmp="$(mktemp)"
+  awk -v k="$2" -v v="$3" 'BEGIN{n=0} /^---$/{n++} n==1 && index($0,k":")==1 {print k": "v; next} {print}' "$1" > "$tmp" && mv "$tmp" "$1"
+}
+section_text() { # section_text <file> <heading> -> content without comments or whitespace
+  awk -v h="## $2" '$0==h{f=1;next} /^## /{f=0} f' "$1" | sed -e 's/<!--.*-->//g' | tr -d '[:space:]'
+}
+
+scan_diff() { ANN_TOTAL="$(added_code | grep -c '@ai-generated' || true)"; }
+
+compute_tier() {
+  TRIGGERED=0; TIER_WHY=()
+  local m ac
+  m="$(patterns_from CORE_PATHS | changed_matching)"
+  if [ -n "$m" ]; then TRIGGERED=1; TIER_WHY+=("core path changed: $(printf '%s\n' "$m" | head -n3 | paste -sd, -)"); fi
+  if [ -n "${CORE_MANIFESTS:-}" ]; then
+    m="$(printf '%s\n' $CORE_MANIFESTS | changed_matching)"
+    if [ -n "$m" ]; then TRIGGERED=1; TIER_WHY+=("dependency manifest changed: $(printf '%s\n' "$m" | head -n3 | paste -sd, -)"); fi
+  fi
+  if [ -n "${CORE_TRIGGER_REGEX:-}" ]; then
+    ac="$(added_code)"
+    if grep -Eq "$CORE_TRIGGER_REGEX" <<<"$ac"; then TRIGGERED=1; TIER_WHY+=("added code matches core trigger pattern"); fi
+  fi
+}
+
+# ---------- checks ----------
+check_paths() {
+  echo "protected and core paths (R1.3, R2.1, R6.6)"
+  if ! is_agent_branch; then ok "not an agent branch, not applicable"; return; fi
+  local p c f bad=0
+  if [ ! -f CORE_PATHS ]; then fail "CORE_PATHS is missing: declare core paths (an empty file is allowed)"; fi
+  p="$( { printf '%s\n' $ALWAYS_PROTECTED; patterns_from ORACLE_PATHS; } | changed_matching | grep -vE '^\.harness/(gates/|metrics\.csv$)' || true)"
+  if [ -n "$p" ]; then
+    while IFS= read -r f; do fail "agent branch changed a protected path: $f"; bad=1; done <<<"$p"
+  fi
+  c="$(patterns_from CORE_PATHS | changed_matching)"
+  if [ -n "$c" ]; then
+    while IFS= read -r f; do fail "agent branch changed a core path: $f (R2.1)"; bad=1; done <<<"$c"
+  fi
+  [ "$bad" -eq 0 ] && ok "no protected or core paths changed" || true
+}
+
+check_annotations() {
+  echo "annotations (R8.1)"
+  local files=() f added n total=0 line bad=0
+  mapfile -t files < <(git diff --name-only --no-renames --diff-filter=AM "$MB" HEAD -- . ${NC_EX[@]+"${NC_EX[@]}"})
+  for f in "${files[@]-}"; do
+    [ -n "$f" ] || continue
+    added="$(git diff -U0 --no-renames "$MB" HEAD -- "$f" | grep '^+' | grep -v '^+++ ' || true)"
+    [ -n "$added" ] || continue
+    n="$(grep -c '@ai-generated' <<<"$added" || true)"
+    total=$((total + n))
+    if is_agent_branch && [ "$n" -eq 0 ]; then
+      fail "$f: changed on an agent branch without an @ai-generated annotation"; bad=1
+    fi
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      grep -qE 'date=[0-9]{4}-[0-9]{2}-[0-9]{2}' <<<"$line" || { fail "$f: annotation missing date=YYYY-MM-DD"; bad=1; }
+      grep -qE 'model=[^[:space:]]+' <<<"$line" || { fail "$f: annotation missing model=..."; bad=1; }
+      if [ "$STRICT" -eq 1 ]; then
+        grep -qE 'reviewer=[^[:space:]]+' <<<"$line" || { fail "$f: annotation has no reviewer (engineer fills it after the gate)"; bad=1; }
+      fi
+    done < <(grep '@ai-generated' <<<"$added" || true)
+  done
+  [ "$bad" -eq 0 ] && ok "$total annotation(s) well-formed" || true
+}
+
+check_size() {
+  echo "tier and size (R2.3, R4.4)"
+  compute_tier
+  local lines decl eff limit
+  lines="$(changed_lines)"
+  decl="$(record_field tier || true)"
+  if [ "$TRIGGERED" -eq 1 ]; then
+    note "core triggers: $(printf '%s; ' "${TIER_WHY[@]}")"
+    if [ -n "$decl" ] && [ "$decl" != core ]; then fail "declared tier '$decl' is below the mechanical minimum (core)"; fi
+    eff=core
+  else
+    eff="${decl:-standard}"
+    case "$eff" in light|standard|core) ;; *) fail "unknown tier '$eff'"; eff=standard ;; esac
+  fi
+  case "$eff" in light) limit=$MAX_LINES_LIGHT ;; standard) limit=$MAX_LINES_STANDARD ;; core) limit=$MAX_LINES_CORE ;; esac
+  if [ "$lines" -gt "$limit" ]; then
+    fail "$lines changed lines exceeds the $eff limit of $limit: split the change (R4.4)"
+  else
+    ok "$lines changed lines, tier $eff (limit $limit)"
+  fi
+}
+
+check_record() {
+  echo "gate record (H4, R4.2, R8.2)"
+  local rec tier rev s f mins exp sec req txt
+  rec="$(RECORD)"
+  if [ ! -f "$rec" ]; then
+    if [ "$STRICT" -eq 1 ]; then fail "missing $rec (run: gate start)"; else note "no gate record yet (required at merge)"; fi
+    return
+  fi
+  if [ "$STRICT" -ne 1 ]; then ok "record present: $rec"; return; fi
+  tier="$(record_field tier || true)"
+  rev="$(record_field reviewer || true)"
+  if [ -z "$rev" ] || [ "$rev" = TODO ]; then fail "reviewer not filled in $rec"; fi
+  s="$(record_field started_epoch || true)"; f="$(record_field finished_epoch || true)"; mins="$(record_field review_minutes || true)"
+  if [ -z "$s" ] || [ -z "$f" ] || [ -z "$mins" ]; then
+    fail "review session incomplete (run: gate done)"
+  else
+    case "$s$f$mins" in
+      *[!0-9]*) fail "non-numeric timing fields in $rec" ;;
+      *) exp=$(( (f - s + 59) / 60 )); [ "$exp" -ge 1 ] || exp=1
+         [ "$exp" = "$mins" ] || fail "review_minutes ($mins) does not match the timestamps ($exp)" ;;
+    esac
+  fi
+  case "$tier" in
+    light) req="Summary" ;;
+    standard) req="Summary|Explain-back|Predictions" ;;
+    core) req="Summary|Explain-back|Predictions|Invariants|Break-it|Modification test" ;;
+    *) fail "unknown tier '$tier' in $rec"; return ;;
+  esac
+  local IFS='|'
+  for sec in $req; do
+    txt="$(section_text "$rec" "$sec")"
+    if [ -z "$txt" ]; then fail "section '## $sec' is empty"
+    elif grep -q TODO <<<"$txt"; then fail "section '## $sec' still contains TODO"
+    fi
+  done
+  [ "$FAILS" -eq 0 ] && ok "record complete for tier $tier" || true
+}
+
+is_num() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]]; }
+is_worse() { awk -v v="$1" -v b="$2" -v d="$3" 'BEGIN{ if (d=="up") exit !(v<b); else exit !(v>b) }'; }
+
+ratchet_run() { # ratchet_run <conf> -> sets R_CMD R_DIR R_MODE R_VAL R_BASE
+  local conf="$1"
+  eval "$( ( CMD=""; DIR=down; MODE=enforce; . "./$conf"; printf 'R_CMD=%q R_DIR=%q R_MODE=%q' "$CMD" "$DIR" "$MODE" ) )"
+  R_VAL="$(bash -c "$R_CMD" 2>/dev/null | tail -n1 | tr -d '[:space:]' || true)"
+  R_BASE=""
+  if [ -f "${conf%.conf}.baseline" ]; then R_BASE="$(tr -d '[:space:]' < "${conf%.conf}.baseline")"; fi
+}
+ratchet_confs() { if [ -d "$HDIR/ratchets.d" ]; then find "$HDIR/ratchets.d" -maxdepth 1 -name '*.conf' | sort; fi; }
+
+check_ratchets() {
+  echo "ratchets (H3)"
+  local conf name any=0
+  while IFS= read -r conf; do
+    [ -n "$conf" ] || continue
+    any=1; name="$(basename "$conf" .conf)"
+    ratchet_run "$conf"
+    if ! is_num "$R_VAL"; then fail "ratchet '$name': command did not print a number"; continue; fi
+    if [ -z "$R_BASE" ]; then
+      if [ "$R_MODE" = measure ]; then note "ratchet '$name' (measure only): $R_VAL"
+      else fail "ratchet '$name': no baseline (run: gate ratchet --init $name)"; fi
+      continue
+    fi
+    if is_worse "$R_VAL" "$R_BASE" "$R_DIR"; then
+      if [ "$R_MODE" = measure ]; then note "ratchet '$name' (measure only) worse than baseline: $R_BASE -> $R_VAL"
+      else fail "ratchet '$name' got worse: baseline $R_BASE, now $R_VAL (better is $( [ "$R_DIR" = up ] && echo higher || echo lower ))"; fi
+    elif [ "$R_VAL" != "$R_BASE" ]; then
+      ok "ratchet '$name' improved: $R_BASE -> $R_VAL (tighten with: gate ratchet --update $name)"
+    else
+      ok "ratchet '$name' at baseline ($R_VAL)"
+    fi
+  done < <(ratchet_confs)
+  [ "$any" -eq 1 ] || note "no ratchets configured ($HDIR/ratchets.d)"
+}
+
+# ---------- commands ----------
+cmd_check() {
+  parse_opts "$@"; resolve_base; scan_diff
+  echo "gate check: branch=$BRANCH base=$BASE $([ "$STRICT" -eq 1 ] && echo '(strict)' || echo '(lenient)')"
+  local req=0
+  if is_agent_branch || [ "$ANN_TOTAL" -gt 0 ]; then req=1; fi
+  check_paths
+  check_annotations
+  if [ "$req" -eq 1 ]; then check_size; check_record; else echo "review gate"; note "not required: not an agent branch and no @ai-generated lines added"; fi
+  check_ratchets
+  if [ "$FAILS" -gt 0 ]; then echo "RESULT: $FAILS check(s) failed"; exit 1; fi
+  echo "RESULT: all mechanical checks passed (this does not prove understanding or correctness)"
+}
+
+cmd_tier() {
+  parse_opts "$@"; resolve_base; scan_diff; compute_tier
+  echo "changed lines: $(changed_lines)"
+  if [ "$TRIGGERED" -eq 1 ]; then echo "mechanical minimum tier: core"; printf '  - %s\n' "${TIER_WHY[@]}"
+  else echo "mechanical minimum tier: none (standard by default, light allowed up to $MAX_LINES_LIGHT lines)"; fi
+}
+
+SESS="$(git rev-parse --path-format=absolute --git-common-dir)/harness/sessions"
+
+cmd_start() {
+  parse_opts "$@"; resolve_base; scan_diff
+  [ "$BRANCH" != "$BASE" ] || die "run this on the branch under review, not on $BASE"
+  local s rec open tier t
+  s="$(slug)"; rec="$(RECORD)"
+  mkdir -p "$SESS" "$HDIR/gates"
+  [ ! -f "$SESS/$s" ] || die "a review session is already running for $BRANCH"
+  [ ! -f "$rec" ] || die "record already exists: $rec (remove it to restart)"
+  open="$(find "$SESS" -type f | wc -l | tr -d ' ')"
+  [ "$open" -lt "$MAX_COMPONENTS_IN_STABILIZE" ] || die "R7.3: $open review session(s) already open (cap $MAX_COMPONENTS_IN_STABILIZE); finish one with 'gate done'"
+  compute_tier
+  if [ "$TRIGGERED" -eq 1 ]; then tier=core; else tier="${TIER_DECL:-standard}"; fi
+  case "$tier" in light|standard|core) ;; *) die "tier must be light, standard or core" ;; esac
+  if [ "$TRIGGERED" -eq 1 ] && [ -n "$TIER_DECL" ] && [ "$TIER_DECL" != core ]; then
+    die "declared tier '$TIER_DECL' is below the mechanical minimum (core): $(printf '%s; ' "${TIER_WHY[@]}")"
+  fi
+  if [ "$tier" = light ] && [ "$(changed_lines)" -gt "$MAX_LINES_LIGHT" ]; then
+    die "light tier is limited to $MAX_LINES_LIGHT changed lines"
+  fi
+  t="$(now)"
+  sed -e "s|{{BRANCH}}|$BRANCH|g" -e "s|{{BASE}}|$BASE|g" -e "s|{{TIER}}|$tier|g" \
+      -e "s|{{STARTED}}|$(iso "$t")|g" -e "s|{{STARTED_EPOCH}}|$t|g" \
+      "$HARNESS_ROOT/templates/gate-record.md" > "$rec"
+  echo "$t" > "$SESS/$s"
+  echo "review session started: tier $tier, record $rec"
+  echo "Write the Explain-back in the record BEFORE you read the agent's summary (R4.2)."
+}
+
+cmd_done() {
+  parse_opts "$@"; resolve_base
+  local s rec start fin mins lines lph flag tier bypass m
+  s="$(slug)"; rec="$(RECORD)"
+  [ -f "$SESS/$s" ] || die "no running review session for $BRANCH (run: gate start)"
+  [ -f "$rec" ] || die "record $rec not found"
+  start="$(cat "$SESS/$s")"; fin="$(now)"
+  mins=$(( (fin - start + 59) / 60 )); [ "$mins" -ge 1 ] || mins=1
+  lines="$(changed_lines)"
+  lph=$(( lines * 60 / mins ))
+  flag=false; [ "$lph" -le "$REVIEW_PACE_FLAG_LPH" ] || flag=true
+  set_field "$rec" finished "$(iso "$fin")"
+  set_field "$rec" finished_epoch "$fin"
+  set_field "$rec" review_minutes "$mins"
+  set_field "$rec" changed_lines "$lines"
+  set_field "$rec" lines_per_hour "$lph"
+  set_field "$rec" pace_flag "$flag"
+  set_field "$rec" defects_found_in_review "$DEFECTS"
+  tier="$(record_field tier || true)"; bypass="$(record_field bypass || true)"
+  m="$HDIR/metrics.csv"
+  [ -f "$m" ] || echo 'date,branch,tier,changed_lines,review_minutes,lines_per_hour,pace_flag,defects_in_review,bypass,later_fix' > "$m"
+  echo "$(isodate "$fin"),$BRANCH,$tier,$lines,$mins,$lph,$flag,$DEFECTS,$([ -n "$bypass" ] && echo yes || echo no)," >> "$m"
+  rm -f "$SESS/$s"
+  echo "review session finished: $mins min, $lines lines, $lph lines/hour"
+  if [ "$flag" = true ]; then echo "FLAG: pace above $REVIEW_PACE_FLAG_LPH lines/hour; this review may not have been thorough"; fi
+  if [ "$mins" -gt "$SESSION_SOFT_LIMIT_MIN" ]; then echo "note: session longer than $SESSION_SOFT_LIMIT_MIN minutes; effectiveness drops in long sessions"; fi
+}
+
+unaccepted_agent_branches() {
+  local ref short
+  git for-each-ref --format='%(refname)' "refs/heads/${AGENT_BRANCH_PREFIX}*" "refs/remotes/*/${AGENT_BRANCH_PREFIX}*" |
+  while IFS= read -r ref; do
+    if ! git merge-base --is-ancestor "$ref" "$BASE"; then
+      short="${ref#refs/heads/}"; short="${short#refs/remotes/*/}"; echo "$short"
+    fi
+  done | sort -u
+}
+
+agent_paths() { # agent_paths <name> -> sets AG_BR AG_WT
+  AG_BR="${AGENT_BRANCH_PREFIX}$1"
+  AG_WT="$(dirname "$PROJECT_ROOT")/$(basename "$PROJECT_ROOT").agent-$1"
+}
+
+cmd_agent_start() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: gate agent-start <name>"
+  git rev-parse --verify -q "$BASE" >/dev/null || die "base ref '$BASE' not found"
+  local open cnt; open="$(unaccepted_agent_branches)"
+  cnt="$(printf '%s' "$open" | grep -c . || true)"
+  if [ "$cnt" -ge "$MAX_UNACCEPTED_AGENT_BRANCHES" ]; then
+    die "R7.2: unaccepted agent branch(es) exist (cap $MAX_UNACCEPTED_AGENT_BRANCHES): $(printf '%s ' $open). Accept it, or drop it with 'gate agent-drop <name>'."
+  fi
+  agent_paths "$name"
+  git worktree add -q -b "$AG_BR" "$AG_WT" "$BASE"
+  echo "agent branch: $AG_BR"; echo "worktree:     $AG_WT"
+}
+
+cmd_agent_drop() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: gate agent-drop <name>"
+  agent_paths "$name"
+  echo "dropping $AG_BR and its worktree (unmerged work is discarded)"
+  git worktree remove --force "$AG_WT" 2>/dev/null || true
+  git branch -D "$AG_BR" >/dev/null
+}
+
+cmd_status() {
+  git rev-parse --verify -q "$BASE" >/dev/null || die "base ref '$BASE' not found"
+  local b n=0 lr
+  echo "unaccepted agent branches (R7.2, cap $MAX_UNACCEPTED_AGENT_BRANCHES), drift from $BASE (R7.4):"
+  while IFS= read -r b; do
+    [ -n "$b" ] || continue; n=$((n + 1))
+    lr="$(git rev-list --left-right --count "$BASE...$b" 2>/dev/null || echo '? ?')"
+    echo "  $b: $(echo "$lr" | awk '{print $1" behind, "$2" ahead"}')"
+  done < <(unaccepted_agent_branches)
+  [ "$n" -gt 0 ] || echo "  none"
+  echo "open review sessions (R7.3, cap $MAX_COMPONENTS_IN_STABILIZE):"
+  if [ -d "$SESS" ] && [ -n "$(find "$SESS" -type f)" ]; then find "$SESS" -type f -exec basename {} \; | sed 's/^/  /'; else echo "  none"; fi
+}
+
+cmd_audit() {
+  local ex=() line bad=0
+  mapfile -t ex < <(excludes "$NONCODE_GLOBS")
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if ! grep -qE 'reviewer=[^[:space:]]+' <<<"$line"; then echo "no reviewer: $line"; bad=1; fi
+  done < <(git grep -n '@ai-generated' -- . ${ex[@]+"${ex[@]}"} || true)
+  [ "$bad" -eq 0 ] && echo "audit: every @ai-generated annotation has a reviewer" || { echo "audit: found annotations without a reviewer"; exit 1; }
+}
+
+cmd_ratchet() {
+  parse_opts "$@"
+  local mode="${REST[0]:-}" only="${REST[1]:-}" conf name
+  case "$mode" in --init|init|--update|update) ;; *) die "usage: gate ratchet --init|--update [--force] [name]" ;; esac
+  while IFS= read -r conf; do
+    [ -n "$conf" ] || continue
+    name="$(basename "$conf" .conf)"
+    [ -z "$only" ] || [ "$only" = "$name" ] || continue
+    ratchet_run "$conf"
+    is_num "$R_VAL" || { echo "ratchet '$name': command did not print a number"; continue; }
+    case "$mode" in
+      *init)
+        if [ -n "$R_BASE" ]; then echo "ratchet '$name': baseline exists ($R_BASE), use --update"
+        else echo "$R_VAL" > "${conf%.conf}.baseline"; echo "ratchet '$name': baseline set to $R_VAL"; fi ;;
+      *update)
+        if [ -n "$R_BASE" ] && is_worse "$R_VAL" "$R_BASE" "$R_DIR" && [ "$FORCE" -ne 1 ]; then
+          echo "ratchet '$name': refusing to loosen the baseline ($R_BASE -> $R_VAL). Use --force only deliberately (R8.3)."
+        else echo "$R_VAL" > "${conf%.conf}.baseline"; echo "ratchet '$name': baseline now $R_VAL"; fi ;;
+    esac
+  done < <(ratchet_confs)
+}
+
+cmd_install_hooks() {
+  local rel="$SELF"
+  case "$SELF" in "$PROJECT_ROOT"/*) rel="\$(git rev-parse --show-toplevel)/${SELF#"$PROJECT_ROOT"/}" ;; esac
+  mkdir -p .githooks
+  printf '#!/usr/bin/env bash\n# Installed by gate. Runs the same checks as CI, in lenient mode.\nexec "%s" check\n' "$rel" > .githooks/pre-push
+  chmod +x .githooks/pre-push
+  git config core.hooksPath .githooks
+  echo "installed .githooks/pre-push (core.hooksPath set). Commit .githooks/ on a human branch."
+}
+
+usage() {
+  cat <<'EOF'
+gate <command> [options]
+  check [--strict] [--base REF] [--branch NAME]   run all mechanical checks (CI uses --strict)
+  tier                                            show the mechanical minimum tier and changed lines
+  start [--tier light|standard|core]              open a review session and create the gate record
+  done [--defects N]                              close the session; records minutes, pace, metrics
+  agent-start <name> | agent-drop <name>          create or discard an agent branch and worktree
+  status                                          unaccepted agent branches, drift, open sessions
+  audit                                           every @ai-generated annotation must have a reviewer
+  ratchet --init|--update [--force] [name]        set or tighten ratchet baselines (human only)
+  install-hooks                                   install the pre-push hook
+EOF
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  check) cmd_check "$@" ;;
+  tier) cmd_tier "$@" ;;
+  start) cmd_start "$@" ;;
+  done) cmd_done "$@" ;;
+  agent-start) cmd_agent_start "$@" ;;
+  agent-drop) cmd_agent_drop "$@" ;;
+  status) cmd_status ;;
+  audit) cmd_audit ;;
+  ratchet) cmd_ratchet "$@" ;;
+  install-hooks) cmd_install_hooks ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 2 ;;
+esac
+

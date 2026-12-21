@@ -1,0 +1,7 @@
+# Oracle paths (FRAMEWORK R1.2, R1.3). One git glob pathspec per line.
+# Acceptance checks you wrote or approved. Agents cannot edit or delete them.
+#
+# Examples:
+# tests/oracle/
+# tests/properties/**
+

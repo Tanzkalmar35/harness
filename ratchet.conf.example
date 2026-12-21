@@ -1,0 +1,7 @@
+# Copy to <project>/.harness/ratchets.d/<name>.conf  (one file per ratchet).
+# CMD runs from the project root and must print one number on its last line.
+# Then run: gate ratchet --init <name>   (writes <name>.baseline; commit both on a human branch)
+CMD='cargo clippy --all-targets 2>&1 | grep -c "^warning"'
+DIR=down        # down: lower is better (warnings, complexity). up: higher is better (mutation score).
+MODE=enforce    # enforce: fail when worse than baseline. measure: only report (use for mutation score at first).
+

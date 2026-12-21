@@ -1,0 +1,6 @@
+# Copy to <project>/.harness/project.conf. Only these keys are read; everything else is ignored.
+BASE_REF='main'
+CORE_MANIFESTS='Cargo.toml go.mod'
+CORE_TRIGGER_REGEX='\bunsafe\b|extern "C"|import "C"|tokio::spawn|Mutex|RwLock|Atomic'
+SIZE_EXCLUDE='*.lock go.sum .harness/gates/** .harness/metrics.csv'
+NONCODE_GLOBS='*.md *.lock *.json *.txt *.csv .harness/**'

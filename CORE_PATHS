@@ -1,0 +1,10 @@
+# Core paths (FRAMEWORK R2.1). One git glob pathspec per line.
+# Code under these paths is written by hand. Agents may review and test it, never author it.
+# A trailing slash means "everything below". Patterns without a slash match in any directory.
+# Unknown paths default to the Standard tier, so keep this list honest.
+#
+# Examples:
+# src/core/
+# src/protocol/**
+# src/**/crypto*.rs
+
